@@ -57,6 +57,147 @@ pub struct SearchResult {
     pub expr: Expr,
 }
 
+/// Unary and binary operator sets selected by the config.
+struct OpSets {
+    unary: Vec<Op>,
+    binary: Vec<Op>,
+}
+
+impl OpSets {
+    fn from_config(config: &SearchConfig) -> Self {
+        let mut unary = vec![Op::Neg, Op::Inv, Op::Exp, Op::Ln, Op::Sqrt];
+        if config.use_trig {
+            unary.push(Op::Sin);
+            unary.push(Op::Cos);
+        }
+        let mut binary = vec![Op::Add, Op::Sub, Op::Mul, Op::Div];
+        if config.use_eml_primitive {
+            binary.push(Op::Eml);
+        }
+        OpSets { unary, binary }
+    }
+}
+
+/// True when `best` already meets the precision goal.
+fn goal_met(best: &Option<SearchResult>, config: &SearchConfig) -> bool {
+    best.as_ref()
+        .is_some_and(|b| b.error <= config.precision_goal)
+}
+
+/// Push `e` when its fingerprint is finite and unseen.
+fn push_if_new(out: &mut Vec<Expr>, seen: &Seen, e: Expr, n_vars: usize) {
+    if let Some(fp) = fingerprint(&e, n_vars, &[]) {
+        if is_new(seen, fp) {
+            out.push(e);
+        }
+    }
+}
+
+/// Level 0: the constants 0 and 1 and every variable.
+fn seed_level(seen: &Seen, n_vars: usize) -> Vec<Expr> {
+    let mut level = Vec::new();
+    for v in [0.0_f64, 1.0] {
+        push_if_new(&mut level, seen, Expr::new_const(v), n_vars);
+    }
+    for i in 0..n_vars {
+        push_if_new(&mut level, seen, Expr::new_var(i), n_vars);
+    }
+    level
+}
+
+/// Apply each unary op to every expression in `all_exprs`.
+fn expand_unary(
+    all_exprs: &[Expr],
+    ops: &[Op],
+    seen: &Seen,
+    n_vars: usize,
+    candidates: &mut Vec<Expr>,
+) {
+    for expr in all_exprs {
+        if candidates.len() >= MAX_CANDIDATES_PER_LEVEL {
+            break;
+        }
+        for op in ops {
+            if expr.nodes.len() + 1 > MAX_NODES {
+                continue;
+            }
+            let mut nodes = expr.nodes.clone();
+            nodes.push(Node::Op(op.clone()));
+            push_if_new(candidates, seen, Expr { nodes, n_vars }, n_vars);
+        }
+    }
+}
+
+/// Join two node lists with a binary op into a candidate.
+fn join(left: &Expr, right: &Expr, op: &Op, n_vars: usize) -> Expr {
+    let mut nodes = left.nodes.clone();
+    nodes.extend_from_slice(&right.nodes);
+    nodes.push(Node::Op(op.clone()));
+    Expr { nodes, n_vars }
+}
+
+/// Combine pairs from `all_exprs` with each binary op, both orders for
+/// non-commutative ops.
+fn expand_binary(
+    all_exprs: &[Expr],
+    config: &SearchConfig,
+    ops: &[Op],
+    seen: &Seen,
+    n_vars: usize,
+    candidates: &mut Vec<Expr>,
+) {
+    for (i, left) in all_exprs.iter().enumerate() {
+        if candidates.len() >= MAX_CANDIDATES_PER_LEVEL {
+            break;
+        }
+        for right in all_exprs.iter().take(i + 1) {
+            if left.complexity() + right.complexity() >= config.max_complexity {
+                continue;
+            }
+            if left.nodes.len() + right.nodes.len() + 1 > MAX_NODES {
+                continue;
+            }
+            for op in ops {
+                push_if_new(candidates, seen, join(left, right, op, n_vars), n_vars);
+                if matches!(op, Op::Sub | Op::Div | Op::Eml) {
+                    push_if_new(candidates, seen, join(right, left, op, n_vars), n_vars);
+                }
+            }
+        }
+    }
+}
+
+/// Sort by error, keep the beam, and carry the best quarter forward.
+///
+/// Without the working-set trim `all_exprs` grew every level and the O(n^2)
+/// binary step grew with it, unbounded by any config knob.
+fn select_and_prune(
+    mut scored: Vec<SearchResult>,
+    all_exprs: &mut Vec<Expr>,
+    config: &SearchConfig,
+) {
+    scored.sort_by(|a, b| {
+        a.error
+            .partial_cmp(&b.error)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scored.truncate(config.beam_width.min(MAX_BEAM_WIDTH));
+    let carry = (config.beam_width / 4).max(1);
+    all_exprs.extend(scored.iter().take(carry).map(|r| r.expr.clone()));
+    if all_exprs.len() > MAX_WORKING_SET {
+        all_exprs.truncate(MAX_WORKING_SET);
+    }
+}
+
+/// Caller-input guard: `None` for the documented degenerate inputs.
+fn inputs_valid(data: &[Vec<f64>], y: &[f64], n_vars: usize, config: &SearchConfig) -> bool {
+    !(data.is_empty()
+        || y.is_empty()
+        || n_vars == 0
+        || config.max_complexity == 0
+        || config.max_complexity > MAX_COMPLEXITY_CAP)
+}
+
 /// Search for the expression that best fits `data -> y`.
 ///
 /// Returns `None` when no candidate evaluated to a finite error anywhere in the
@@ -67,175 +208,38 @@ pub fn search(
     n_vars: usize,
     config: &SearchConfig,
 ) -> Option<SearchResult> {
-    // These conditions are *caller input*, not internal invariants, and the
-    // function documents that it returns `None` for them. Asserting them as
-    // well made the documented path unreachable in a debug build: the assert
-    // fired before the guard below could answer. `debug_assert!` belongs on
-    // facts this code establishes for itself, not on data handed in.
-    if data.is_empty() || y.is_empty() || n_vars == 0 {
+    if !inputs_valid(data, y, n_vars, config) {
         return None;
     }
-    if config.max_complexity == 0 || config.max_complexity > MAX_COMPLEXITY_CAP {
-        return None;
-    }
-    debug_assert!(!y.is_empty(), "the guard above should have returned");
-    debug_assert!(
-        config.max_complexity <= MAX_COMPLEXITY_CAP,
-        "complexity cap not enforced"
-    );
     let seen: Seen = Seen::new();
     let mut best: Option<SearchResult> = None;
+    let ops = OpSets::from_config(config);
 
-    // Build operator list
-    let unary_ops: Vec<Op> = {
-        let mut ops = vec![Op::Neg, Op::Inv, Op::Exp, Op::Ln, Op::Sqrt];
-        if config.use_trig {
-            ops.push(Op::Sin);
-            ops.push(Op::Cos);
-        }
-        ops
-    };
-    let binary_ops: Vec<Op> = {
-        let mut ops = vec![Op::Add, Op::Sub, Op::Mul, Op::Div];
-        if config.use_eml_primitive {
-            ops.push(Op::Eml);
-        }
-        ops
-    };
-
-    // Level 0: seeds — constants and variables
-    let mut level: Vec<Expr> = Vec::new();
-    for v in [0.0_f64, 1.0] {
-        let e = Expr::new_const(v);
-        if let Some(fp) = fingerprint(&e, n_vars, &[]) {
-            if is_new(&seen, fp) {
-                level.push(e);
-            }
-        }
-    }
-    for i in 0..n_vars {
-        let e = Expr::new_var(i);
-        if let Some(fp) = fingerprint(&e, n_vars, &[]) {
-            if is_new(&seen, fp) {
-                level.push(e);
-            }
-        }
-    }
-
-    // Score seeds
-    let mut scored = score_level(&level, data, y, config, n_vars);
+    let level = seed_level(&seen, n_vars);
+    let scored = score_level(&level, data, y, config, n_vars);
     update_best(&mut best, &scored, config);
-    if best
-        .as_ref()
-        .is_some_and(|b| b.error <= config.precision_goal)
-    {
+    if goal_met(&best, config) {
         return best;
     }
 
-    let mut all_exprs = level.clone();
-
-    // BFS by complexity. Bounded three ways: the level count, the working-set
-    // size that drives the quadratic binary step, and the per-level candidate
-    // count.
+    let mut all_exprs = level;
     for _depth in 1..config.max_complexity.min(MAX_COMPLEXITY_CAP) {
         debug_assert!(
             all_exprs.len() <= MAX_WORKING_SET,
             "the working set must stay within its cap between levels"
         );
         let mut candidates: Vec<Expr> = Vec::new();
-
-        // Unary: apply each unary op to every expr in all_exprs
-        for expr in &all_exprs {
-            if candidates.len() >= MAX_CANDIDATES_PER_LEVEL {
-                break;
-            }
-            for op in &unary_ops {
-                if expr.nodes.len() + 1 > MAX_NODES {
-                    continue;
-                }
-                let mut nodes = expr.nodes.clone();
-                nodes.push(Node::Op(op.clone()));
-                let candidate = Expr { nodes, n_vars };
-                if let Some(fp) = fingerprint(&candidate, n_vars, &[]) {
-                    if is_new(&seen, fp) {
-                        candidates.push(candidate);
-                    }
-                }
-            }
-        }
-
-        // Binary: combine pairs from all_exprs
-        for (i, left) in all_exprs.iter().enumerate() {
-            if candidates.len() >= MAX_CANDIDATES_PER_LEVEL {
-                break;
-            }
-            for right in all_exprs.iter().take(i + 1) {
-                if left.complexity() + right.complexity() >= config.max_complexity {
-                    continue;
-                }
-                if left.nodes.len() + right.nodes.len() + 1 > MAX_NODES {
-                    continue;
-                }
-                for op in &binary_ops {
-                    let mut nodes = left.nodes.clone();
-                    nodes.extend_from_slice(&right.nodes);
-                    nodes.push(Node::Op(op.clone()));
-                    let candidate = Expr { nodes, n_vars };
-                    if let Some(fp) = fingerprint(&candidate, n_vars, &[]) {
-                        if is_new(&seen, fp) {
-                            candidates.push(candidate.clone());
-                        }
-                    }
-                    // Also try right op left (non-commutative ops)
-                    if matches!(op, Op::Sub | Op::Div | Op::Eml) {
-                        let mut nodes2 = right.nodes.clone();
-                        nodes2.extend_from_slice(&left.nodes);
-                        nodes2.push(Node::Op(op.clone()));
-                        let candidate2 = Expr {
-                            nodes: nodes2,
-                            n_vars,
-                        };
-                        if let Some(fp) = fingerprint(&candidate2, n_vars, &[]) {
-                            if is_new(&seen, fp) {
-                                candidates.push(candidate2);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        expand_unary(&all_exprs, &ops.unary, &seen, n_vars, &mut candidates);
+        expand_binary(&all_exprs, config, &ops.binary, &seen, n_vars, &mut candidates);
         if candidates.is_empty() {
             break;
         }
-
-        // Score candidates in parallel
-        scored = score_level(&candidates, data, y, config, n_vars);
+        let scored = score_level(&candidates, data, y, config, n_vars);
         update_best(&mut best, &scored, config);
-
-        if best
-            .as_ref()
-            .is_some_and(|b| b.error <= config.precision_goal)
-        {
+        if goal_met(&best, config) {
             return best;
         }
-
-        // Beam pruning: keep top beam_width by penalized error
-        scored.sort_by(|a, b| {
-            a.error
-                .partial_cmp(&b.error)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        scored.truncate(config.beam_width.min(MAX_BEAM_WIDTH));
-
-        // Carry the best quarter of the beam into the next level, then trim the
-        // working set. Without the trim `all_exprs` grew every level and the
-        // O(n^2) binary step above grew with it, unbounded by any config knob.
-        let carry = (config.beam_width / 4).max(1);
-        all_exprs.extend(scored.iter().take(carry).map(|r| r.expr.clone()));
-        if all_exprs.len() > MAX_WORKING_SET {
-            all_exprs.truncate(MAX_WORKING_SET);
-        }
+        select_and_prune(scored, &mut all_exprs, config);
     }
 
     debug_assert!(
@@ -359,6 +363,21 @@ mod tests {
             got.error,
             got.formula
         );
+    }
+
+    #[test]
+    fn search_is_pinned() {
+        let xs = linspace(0.1, 2.0, 25);
+        let ys: Vec<f64> = xs.iter().map(|x| x.exp() + 0.5 * x).collect();
+        let cfg = SearchConfig {
+            max_complexity: 5,
+            beam_width: 300,
+            ..SearchConfig::default()
+        };
+        let got = search(&[xs], &ys, 1, &cfg).expect("a result");
+        assert_eq!(got.formula, "(exp(x) / sin(1.0000))");
+        assert_eq!(got.complexity, 5);
+        assert!((got.error - 1.4616662529748467e-1).abs() < 1e-12);
     }
 
     #[test]

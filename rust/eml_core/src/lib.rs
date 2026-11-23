@@ -46,15 +46,6 @@ pub mod octonion;
 pub mod pair;
 pub mod point;
 
-// The `arithmos_bridge.rs` skeleton in this directory is NOT wired up. It was
-// declared behind `#[cfg(feature = "with-arithmos")]`, but that feature was
-// never added to `Cargo.toml` and `arithmos_core` was never added to
-// `[dependencies]`, so the module -- and the three `#[test]`s inside it -- could
-// not compile under any feature combination, including `--all-features`. It is
-// left on disk untouched rather than deleted, but it is dead: declaring the
-// feature would only turn an invisible defect into a build failure, because the
-// crate it imports is absent. The upstream is now `Arithma`, not `arithmos`.
-
 #[cfg(feature = "python")]
 use discover::search::{search, SearchConfig};
 use guard::{check_len, check_pair, InputError};
